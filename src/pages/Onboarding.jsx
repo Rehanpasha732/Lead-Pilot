@@ -1,15 +1,16 @@
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   Plus,
   Trash2,
   Calendar,
   Check,
-  Globe,
   Instagram,
   MessageCircle,
   ArrowRight,
   ArrowLeft,
+  LogOut,
 } from "lucide-react";
 import {
   Button,
@@ -20,22 +21,38 @@ import {
   Card,
 } from "../components/ui.jsx";
 import { Stepper } from "../components/Stepper.jsx";
-import { useApp } from "../context/AppContext.jsx";
+import { InlineError, Spinner } from "../components/states.jsx";
+import { Logo } from "../components/Logo.jsx";
+import { DocumentUpload } from "../components/DocumentUpload.jsx";
+import {
+  businessApi,
+  availabilityApi,
+  calendarApi,
+  documentsApi,
+  apiErrorMessage,
+} from "../lib/api.js";
+import { TONES } from "../lib/mappers.js";
+import { useAuth } from "../context/AuthContext.jsx";
 
 const stepTitles = ["Business basics", "Availability", "Connect channels"];
 
-const tones = [
-  { key: "friendly", label: "Friendly" },
-  { key: "formal", label: "Formal" },
-  { key: "direct", label: "Short & direct" },
-];
-
 const weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+// UI labels ↔ the 24h values the backend stores.
+const TIME_VALUES = {
+  "8:00am": "08:00",
+  "9:00am": "09:00",
+  "10:00am": "10:00",
+  "4:00pm": "16:00",
+  "5:00pm": "17:00",
+  "6:00pm": "18:00",
+  "7:00pm": "19:00",
+};
 
 function TonePicker({ value, onChange }) {
   return (
     <div className="flex flex-wrap gap-2">
-      {tones.map((t) => (
+      {TONES.map((t) => (
         <button
           key={t.key}
           type="button"
@@ -59,6 +76,14 @@ function StepBasics({ form, setForm }) {
       ...f,
       faqs: f.faqs.map((q, idx) => (idx === i ? { ...q, [key]: value } : q)),
     }));
+
+  // Files are held here and uploaded once the business exists (on save).
+  const docItems = form.documents.map((file, i) => ({
+    key: `${file.name}-${i}`,
+    name: file.name,
+    size: file.size,
+    file,
+  }));
 
   return (
     <div className="space-y-6">
@@ -154,13 +179,26 @@ function StepBasics({ form, setForm }) {
         </Button>
       </div>
 
+      <DocumentUpload
+        items={docItems}
+        onAdd={(file) =>
+          setForm((f) => ({ ...f, documents: [...f.documents, file] }))
+        }
+        onRemove={(doc) =>
+          setForm((f) => ({
+            ...f,
+            documents: f.documents.filter((file) => file !== doc.file),
+          }))
+        }
+      />
+
       <div>
         <Label hint="How the AI should sound when it replies to leads.">
           Reply tone
         </Label>
         <TonePicker
-          value={form.tone}
-          onChange={(tone) => setForm((f) => ({ ...f, tone }))}
+          value={form.reply_tone}
+          onChange={(reply_tone) => setForm((f) => ({ ...f, reply_tone }))}
         />
       </div>
 
@@ -170,8 +208,10 @@ function StepBasics({ form, setForm }) {
         </Label>
         <Textarea
           rows={3}
-          value={form.rules}
-          onChange={(e) => setForm((f) => ({ ...f, rules: e.target.value }))}
+          value={form.reply_rules}
+          onChange={(e) =>
+            setForm((f) => ({ ...f, reply_rules: e.target.value }))
+          }
           placeholder={'e.g. "Never give an exact price, always give a range. Always offer to book a meeting."'}
         />
       </div>
@@ -179,7 +219,7 @@ function StepBasics({ form, setForm }) {
   );
 }
 
-function StepAvailability({ form, setForm }) {
+function StepAvailability({ form, setForm, onConnectCalendar, connecting }) {
   return (
     <div className="space-y-6">
       <Card className="flex flex-col items-start gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
@@ -189,10 +229,11 @@ function StepAvailability({ form, setForm }) {
           </span>
           <div>
             <p className="text-sm font-medium text-slate-900">
-              Connect your calendar
+              Connect your Google calendar
             </p>
             <p className="text-xs text-slate-500">
-              The AI only offers meeting times when you're actually free.
+              Slots skip times you're busy, and booked meetings appear on
+              your calendar automatically.
             </p>
           </div>
         </div>
@@ -203,9 +244,11 @@ function StepAvailability({ form, setForm }) {
         ) : (
           <Button
             variant="secondary"
-            onClick={() => setForm((f) => ({ ...f, calendarConnected: true }))}
+            onClick={onConnectCalendar}
+            disabled={connecting}
           >
-            Connect calendar
+            {connecting && <Spinner size={14} />}
+            Connect Google calendar
           </Button>
         )}
       </Card>
@@ -283,13 +326,6 @@ function StepAvailability({ form, setForm }) {
 
 const channelMeta = [
   {
-    key: "website",
-    name: "Website form",
-    Icon: Globe,
-    iconClass: "bg-slate-100 text-slate-600",
-    text: "We give you a small snippet for your contact form — new submissions flow straight in.",
-  },
-  {
     key: "whatsapp",
     name: "WhatsApp",
     Icon: MessageCircle,
@@ -305,82 +341,228 @@ const channelMeta = [
   },
 ];
 
-function StepChannels({ form, setForm }) {
-  const toggle = (key) =>
-    setForm((f) => ({
-      ...f,
-      connected: f.connected.includes(key)
-        ? f.connected.filter((k) => k !== key)
-        : [...f.connected, key],
-    }));
-
+// Channels are connected from Settings (they need the business to exist
+// first, since the credentials attach to it) — onboarding just explains.
+function StepChannels() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-slate-500">
-        Connect at least one channel — this is where your leads come from. You
-        can add more anytime in settings.
+        This is where your leads come from. Finish setup, then connect your
+        channels in settings — it takes a minute.
       </p>
-      {channelMeta.map((ch) => {
-        const connected = form.connected.includes(ch.key);
-        return (
-          <Card
-            key={ch.key}
-            className="flex flex-col items-start gap-4 p-5 sm:flex-row sm:items-center sm:justify-between"
-          >
-            <div className="flex items-start gap-3">
-              <span
-                className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${ch.iconClass}`}
-              >
-                <ch.Icon size={18} />
-              </span>
-              <div>
-                <p className="text-sm font-medium text-slate-900">{ch.name}</p>
-                <p className="mt-0.5 text-xs text-slate-500">{ch.text}</p>
-              </div>
+      {channelMeta.map((ch) => (
+        <Card
+          key={ch.key}
+          className="flex flex-col items-start gap-4 p-5 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-3">
+            <span
+              className={`inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${ch.iconClass}`}
+            >
+              <ch.Icon size={18} />
+            </span>
+            <div>
+              <p className="text-sm font-medium text-slate-900">{ch.name}</p>
+              <p className="mt-0.5 text-xs text-slate-500">{ch.text}</p>
             </div>
-            {connected ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700">
-                <Check size={12} /> Connected
-              </span>
-            ) : (
-              <Button variant="secondary" onClick={() => toggle(ch.key)}>
-                Connect
-              </Button>
-            )}
-          </Card>
-        );
-      })}
+          </div>
+          <span className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-500">
+            {ch.key === "whatsapp" ? "Connect in settings" : "Coming soon"}
+          </span>
+        </Card>
+      ))}
     </div>
   );
 }
 
 export default function Onboarding() {
   const navigate = useNavigate();
-  const { business, faqs } = useApp();
+  const queryClient = useQueryClient();
+  const { logout } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [step, setStep] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [error, setError] = useState("");
   const [form, setForm] = useState({
-    // Step 1 — pre-filled from mock so the wizard demos nicely
-    name: business.name,
-    type: business.type,
-    services: business.services,
-    faqs: faqs.map(({ question, answer }) => ({ question, answer })),
-    tone: business.tone,
-    rules: business.rules,
-    // Step 2
+    // Step 1 — becomes the business knowledge via POST /api/businesses
+    name: "",
+    type: "real_estate",
+    services: "",
+    faqs: [{ question: "", answer: "" }],
+    documents: [], // File objects, uploaded once the business is created
+    reply_tone: "friendly",
+    reply_rules: "",
+    // Step 2 (UI-only for now)
     calendarConnected: false,
     workDays: ["Mon", "Tue", "Wed", "Thu", "Fri"],
     startTime: "9:00am",
     endTime: "6:00pm",
     slotLength: "30 minutes",
-    // Step 3
+    // Step 3 (UI-only for now)
     connected: [],
   });
 
-  const next = () =>
-    step < 2 ? setStep(step + 1) : navigate("/app");
+  // Returning from the Google OAuth redirect: restore the wizard state
+  // saved before leaving, mark the calendar connected, resume step 2.
+  useEffect(() => {
+    const status = searchParams.get("calendar");
+    if (!status) return;
+
+    const draft = localStorage.getItem("onboarding_draft");
+    if (draft) {
+      try {
+        // documents holds File objects, which don't survive JSON — any
+        // PDFs picked before the redirect were already uploaded.
+        setForm((f) => ({ ...f, ...JSON.parse(draft), documents: [] }));
+      } catch {
+        /* corrupted draft — keep defaults */
+      }
+      localStorage.removeItem("onboarding_draft");
+    }
+    if (status === "connected") {
+      setForm((f) => ({ ...f, calendarConnected: true }));
+      setStep(1);
+    } else {
+      setStep(1);
+      setError("Google calendar couldn't connect — please try again.");
+    }
+    setSearchParams({}, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Real Google OAuth. The business must exist first (tokens attach to
+  // it), so a draft of step 1 is saved before leaving the page.
+  const connectCalendar = async () => {
+    if (!form.name.trim()) {
+      setStep(0);
+      setError("Please give your business a name first.");
+      return;
+    }
+    setConnecting(true);
+    setError("");
+    try {
+      await businessApi.upsert({
+        name: form.name.trim(),
+        type: form.type,
+        services: form.services,
+        reply_tone: form.reply_tone,
+        reply_rules: form.reply_rules,
+      });
+      // Upload now — File objects can't be stashed across the redirect.
+      for (const file of form.documents) {
+        await documentsApi.upload(file).catch(() => undefined);
+      }
+      const { documents, ...serializable } = form;
+      localStorage.setItem("onboarding_draft", JSON.stringify(serializable));
+      const { url } = await calendarApi.googleAuthUrl("/onboarding");
+      window.location.assign(url);
+    } catch (err) {
+      setError(apiErrorMessage(err, "Couldn't start the Google connection."));
+      setConnecting(false);
+    }
+  };
+
+  const saveBusiness = async () => {
+    if (!form.name.trim()) {
+      setStep(0);
+      setError("Please give your business a name first.");
+      return false;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      await businessApi.upsert({
+        name: form.name.trim(),
+        type: form.type,
+        services: form.services,
+        reply_tone: form.reply_tone,
+        reply_rules: form.reply_rules,
+      });
+      for (const faq of form.faqs) {
+        if (faq.question.trim() && faq.answer.trim()) {
+          await businessApi.addFaq({
+            question: faq.question.trim(),
+            answer: faq.answer.trim(),
+          });
+        }
+      }
+      // The business exists now, so the picked PDFs can be attached to it.
+      const failed = [];
+      for (const file of form.documents) {
+        try {
+          await documentsApi.upload(file);
+        } catch {
+          failed.push(file.name);
+        }
+      }
+      // Persist availability so meeting slots come from these settings.
+      await availabilityApi.update({
+        calendar_connected: form.calendarConnected,
+        work_days: form.workDays,
+        day_start: TIME_VALUES[form.startTime] ?? "09:00",
+        day_end: TIME_VALUES[form.endTime] ?? "18:00",
+        slot_minutes: parseInt(form.slotLength, 10) || 30,
+      });
+      // Drop the cached "no business yet" result entirely so AppLayout
+      // fetches fresh on mount (it isn't mounted here, so a plain
+      // invalidate wouldn't refetch it).
+      queryClient.removeQueries({ queryKey: ["business"] });
+      queryClient.invalidateQueries({ queryKey: ["documents"] });
+
+      // Everything else saved — a bad PDF shouldn't block finishing setup.
+      if (failed.length > 0) {
+        setSaving(false);
+        setStep(0);
+        setError(
+          `Your business was saved, but these files couldn't be read: ${failed.join(", ")}. Remove them and continue, or add them later in settings.`
+        );
+        setForm((f) => ({
+          ...f,
+          documents: f.documents.filter((file) => failed.includes(file.name)),
+        }));
+        return false;
+      }
+      return true;
+    } catch (err) {
+      setError(apiErrorMessage(err, "Couldn't save your business."));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const next = async () => {
+    if (step < 2) {
+      setStep(step + 1);
+      return;
+    }
+    if (await saveBusiness()) navigate("/app");
+  };
+
+  const saveDraft = async () => {
+    if (await saveBusiness()) navigate("/app");
+  };
 
   return (
-    <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
+    <div className="min-h-screen bg-slate-50">
+      {/* Minimal header — no app sidebar until setup is complete */}
+      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white">
+        <div className="mx-auto flex h-16 max-w-3xl items-center justify-between px-4 sm:px-6">
+          <Logo size="sm" />
+          <button
+            onClick={() => {
+              logout();
+              navigate("/");
+            }}
+            className="inline-flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-900 cursor-pointer"
+          >
+            <LogOut size={15} /> Log out
+          </button>
+        </div>
+      </header>
+
+      <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
       <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
         Set up your AI assistant
       </h1>
@@ -399,27 +581,42 @@ export default function Onboarding() {
         </h2>
         <div className="mt-6">
           {step === 0 && <StepBasics form={form} setForm={setForm} />}
-          {step === 1 && <StepAvailability form={form} setForm={setForm} />}
-          {step === 2 && <StepChannels form={form} setForm={setForm} />}
+          {step === 1 && (
+            <StepAvailability
+              form={form}
+              setForm={setForm}
+              onConnectCalendar={connectCalendar}
+              connecting={connecting}
+            />
+          )}
+          {step === 2 && <StepChannels />}
         </div>
       </Card>
+
+      {error && (
+        <div className="mt-4">
+          <InlineError>{error}</InlineError>
+        </div>
+      )}
 
       <div className="mt-6 flex items-center justify-between">
         <div className="flex gap-3">
           {step > 0 && (
-            <Button variant="ghost" onClick={() => setStep(step - 1)}>
+            <Button variant="ghost" onClick={() => setStep(step - 1)} disabled={saving}>
               <ArrowLeft size={15} /> Back
             </Button>
           )}
         </div>
         <div className="flex gap-3">
-          <Button variant="secondary" onClick={() => navigate("/app")}>
+          <Button variant="secondary" onClick={saveDraft} disabled={saving}>
             Save draft
           </Button>
-          <Button onClick={next}>
+          <Button onClick={next} disabled={saving}>
+            {saving && <Spinner size={14} />}
             {step < 2 ? "Continue" : "Finish setup"} <ArrowRight size={15} />
           </Button>
         </div>
+      </div>
       </div>
     </div>
   );

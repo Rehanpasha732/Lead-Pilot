@@ -3,7 +3,10 @@ import { useNavigate } from "react-router-dom";
 import { Search } from "lucide-react";
 import { Card, Input } from "../components/ui.jsx";
 import { LeadRow } from "../components/LeadRow.jsx";
-import { useApp } from "../context/AppContext.jsx";
+import { PageLoader, ErrorState, EmptyState } from "../components/states.jsx";
+import { useLeads } from "../lib/queries.js";
+import { apiErrorMessage } from "../lib/api.js";
+import { mapLead } from "../lib/mappers.js";
 
 const filters = [
   { key: "all", label: "All" },
@@ -15,17 +18,20 @@ const filters = [
 
 export default function Leads() {
   const navigate = useNavigate();
-  const { leads } = useApp();
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
 
-  const visible = leads.filter(
-    (l) =>
-      (filter === "all" || l.status === filter) &&
-      (query === "" ||
+  // Status filtering happens server-side (?status=), search client-side.
+  const leadsQuery = useLeads(filter === "all" ? undefined : filter);
+
+  const visible = (leadsQuery.data ?? [])
+    .map(mapLead)
+    .filter(
+      (l) =>
+        query === "" ||
         l.name.toLowerCase().includes(query.toLowerCase()) ||
-        l.preview.toLowerCase().includes(query.toLowerCase()))
-  );
+        l.preview.toLowerCase().includes(query.toLowerCase())
+    );
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
@@ -67,10 +73,15 @@ export default function Leads() {
       </div>
 
       <Card className="mt-4 overflow-hidden">
-        {visible.length === 0 ? (
-          <p className="px-5 py-10 text-center text-sm text-slate-500">
-            No leads match this filter yet.
-          </p>
+        {leadsQuery.isLoading ? (
+          <PageLoader label="Loading leads…" />
+        ) : leadsQuery.isError ? (
+          <ErrorState
+            message={apiErrorMessage(leadsQuery.error, "Couldn't load leads.")}
+            onRetry={() => leadsQuery.refetch()}
+          />
+        ) : visible.length === 0 ? (
+          <EmptyState>No leads match this filter yet.</EmptyState>
         ) : (
           <div className="divide-y divide-slate-100">
             {visible.map((lead) => (

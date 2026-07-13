@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Sparkles,
@@ -13,8 +14,15 @@ import {
 import { Button, Card, Textarea, Avatar } from "../components/ui.jsx";
 import { StatusBadge, ChannelIcon } from "../components/badges.jsx";
 import { ChatBubble } from "../components/ChatBubble.jsx";
-import { useApp } from "../context/AppContext.jsx";
-import { availableSlots, meetings } from "../data/mock.js";
+import {
+  PageLoader,
+  ErrorState,
+  InlineError,
+  Spinner,
+} from "../components/states.jsx";
+import { useLead, useSlots } from "../lib/queries.js";
+import { leadsApi, messagesApi, meetingsApi, apiErrorMessage } from "../lib/api.js";
+import { mapLead, splitConversation, mapSlot } from "../lib/mappers.js";
 
 function formatDateTime(iso) {
   return new Date(iso).toLocaleString([], {
@@ -26,24 +34,44 @@ function formatDateTime(iso) {
   });
 }
 
+// Invalidate everything a lead mutation can touch.
+function useLeadInvalidation(leadId) {
+  const queryClient = useQueryClient();
+  return () => {
+    queryClient.invalidateQueries({ queryKey: ["lead", leadId] });
+    queryClient.invalidateQueries({ queryKey: ["leads"] });
+    queryClient.invalidateQueries({ queryKey: ["stats"] });
+  };
+}
+
 // Editable AI draft awaiting the owner's one-click approval —
 // the heart of "approve before send" mode.
-function DraftPanel({ lead, conversation }) {
-  const { approveDraft, updateDraft } = useApp();
+function DraftPanel({ leadId, draft }) {
   const [editing, setEditing] = useState(false);
-  const [text, setText] = useState(conversation.draft);
-  const [regenerating, setRegenerating] = useState(false);
+  const [text, setText] = useState(draft.body);
+  const invalidate = useLeadInvalidation(leadId);
 
-  const regenerate = () => {
-    setRegenerating(true);
-    // Mock: a real call would re-run the AI workflow.
-    setTimeout(() => {
-      const alt = `${conversation.draft.split(".")[0]}. Happy to share more details or set up a quick call — which works better for you?`;
-      setText(alt);
-      updateDraft(lead.id, alt);
-      setRegenerating(false);
-    }, 700);
-  };
+  // "Approve & send": untouched drafts approve as-is; edited drafts go
+  // through the edit endpoint (which updates the body, then sends).
+  const approve = useMutation({
+    mutationFn: () =>
+      text.trim() !== draft.body.trim()
+        ? messagesApi.edit(draft.id, text.trim())
+        : messagesApi.approve(draft.id),
+    onSuccess: invalidate,
+  });
+
+  const regenerate = useMutation({
+    mutationFn: () => leadsApi.regenerate(leadId),
+    onSuccess: (newDraft) => {
+      setText(newDraft.body);
+      setEditing(false);
+      invalidate();
+    },
+  });
+
+  const busy = approve.isPending || regenerate.isPending;
+  const error = approve.error || regenerate.error;
 
   return (
     <div className="border-t-2 border-amber-300 bg-amber-50/70 p-4 sm:p-5">
@@ -66,23 +94,29 @@ function DraftPanel({ lead, conversation }) {
         </p>
       )}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button onClick={() => approveDraft(lead.id, text)}>
-          <Send size={14} /> Approve & send
+        <Button onClick={() => approve.mutate()} disabled={busy || !text.trim()}>
+          {approve.isPending ? <Spinner size={14} /> : <Send size={14} />}
+          Approve & send
         </Button>
         {editing ? (
-          <Button variant="secondary" onClick={() => { updateDraft(lead.id, text); setEditing(false); }}>
+          <Button variant="secondary" onClick={() => setEditing(false)} disabled={busy}>
             <Check size={14} /> Done editing
           </Button>
         ) : (
-          <Button variant="secondary" onClick={() => setEditing(true)}>
+          <Button variant="secondary" onClick={() => setEditing(true)} disabled={busy}>
             <Pencil size={14} /> Edit
           </Button>
         )}
-        <Button variant="ghost" onClick={regenerate} disabled={regenerating}>
-          <RefreshCw size={14} className={regenerating ? "animate-spin" : ""} />
-          {regenerating ? "Rewriting…" : "Regenerate"}
+        <Button variant="ghost" onClick={() => regenerate.mutate()} disabled={busy}>
+          <RefreshCw size={14} className={regenerate.isPending ? "animate-spin" : ""} />
+          {regenerate.isPending ? "Rewriting…" : "Regenerate"}
         </Button>
       </div>
+      {error && (
+        <div className="mt-2">
+          <InlineError>{apiErrorMessage(error)}</InlineError>
+        </div>
+      )}
       <p className="mt-2 text-xs text-amber-700">
         Nothing sends until you approve it. Tip: turn on auto-send in settings
         once you trust the replies.
@@ -92,22 +126,28 @@ function DraftPanel({ lead, conversation }) {
 }
 
 function BookMeetingPanel({ lead, onClose }) {
-  const { bookMeeting } = useApp();
   const [picked, setPicked] = useState(null);
   const [booked, setBooked] = useState(false);
+  const slotsQuery = useSlots(true);
+  const invalidate = useLeadInvalidation(lead.id);
 
-  const confirm = () => {
-    bookMeeting(lead.id);
-    setBooked(true);
-  };
+  const book = useMutation({
+    mutationFn: () => meetingsApi.book(lead.id, picked),
+    onSuccess: () => {
+      setBooked(true);
+      invalidate();
+    },
+  });
+
+  const slots = (slotsQuery.data ?? []).map(mapSlot);
 
   if (booked) {
-    const slot = availableSlots.find((s) => s.id === picked);
+    const slot = slots.find((s) => s.id === picked);
     return (
       <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-center">
         <Check size={20} className="mx-auto text-blue-600" />
         <p className="mt-2 text-sm font-medium text-blue-800">
-          Meeting booked for {slot.label} at {slot.time}
+          Meeting booked for {slot?.label} at {slot?.time}
         </p>
         <p className="mt-1 text-xs text-blue-600">
           A calendar invite is on its way to {lead.name.split(" ")[0]}.
@@ -131,34 +171,52 @@ function BookMeetingPanel({ lead, onClose }) {
       <p className="mt-1 text-xs text-slate-500">
         Times come from your connected calendar.
       </p>
-      <div className="mt-3 grid grid-cols-2 gap-2">
-        {availableSlots.map((s) => (
-          <button
-            key={s.id}
-            onClick={() => setPicked(s.id)}
-            className={`rounded-lg border px-2 py-2 text-xs font-medium transition-colors cursor-pointer ${
-              picked === s.id
-                ? "border-blue-600 bg-blue-50 text-blue-700"
-                : "border-slate-200 text-slate-600 hover:bg-slate-50"
-            }`}
-          >
-            {s.label}
-            <span className="block text-[11px] font-normal text-slate-400">
-              {s.time}
-            </span>
-          </button>
-        ))}
-      </div>
-      <Button className="mt-3 w-full" disabled={!picked} onClick={confirm}>
+      {slotsQuery.isLoading ? (
+        <PageLoader label="Loading slots…" />
+      ) : slotsQuery.isError ? (
+        <ErrorState
+          message={apiErrorMessage(slotsQuery.error, "Couldn't load slots.")}
+          onRetry={() => slotsQuery.refetch()}
+        />
+      ) : (
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          {slots.slice(0, 8).map((s) => (
+            <button
+              key={s.id}
+              onClick={() => setPicked(s.id)}
+              className={`rounded-lg border px-2 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                picked === s.id
+                  ? "border-blue-600 bg-blue-50 text-blue-700"
+                  : "border-slate-200 text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              {s.label}
+              <span className="block text-[11px] font-normal text-slate-400">
+                {s.time}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {book.error && (
+        <div className="mt-2">
+          <InlineError>{apiErrorMessage(book.error)}</InlineError>
+        </div>
+      )}
+      <Button
+        className="mt-3 w-full"
+        disabled={!picked || book.isPending}
+        onClick={() => book.mutate()}
+      >
+        {book.isPending && <Spinner size={14} />}
         Confirm booking
       </Button>
     </div>
   );
 }
 
-function LeadDetails({ lead }) {
+function LeadDetails({ lead, meeting }) {
   const [showSlots, setShowSlots] = useState(false);
-  const meeting = meetings.find((m) => m.leadId === lead.id);
 
   return (
     <Card className="p-5">
@@ -189,11 +247,15 @@ function LeadDetails({ lead }) {
       </dl>
 
       <div className="mt-5 border-t border-slate-100 pt-5">
-        {meeting && lead.status === "meeting_booked" ? (
+        {meeting ? (
           <div className="rounded-lg border border-blue-200 bg-blue-50 p-3">
             <p className="text-xs font-medium text-blue-800">Upcoming meeting</p>
-            <p className="mt-1 text-sm text-blue-900">{meeting.title}</p>
-            <p className="text-xs text-blue-600">{formatDateTime(meeting.at)}</p>
+            <p className="mt-1 text-sm text-blue-900">
+              Meeting with {lead.name}
+            </p>
+            <p className="text-xs text-blue-600">
+              {formatDateTime(meeting.slot_time)}
+            </p>
           </div>
         ) : showSlots ? (
           <BookMeetingPanel lead={lead} onClose={() => setShowSlots(false)} />
@@ -214,21 +276,41 @@ function LeadDetails({ lead }) {
 export default function Conversation() {
   const { leadId } = useParams();
   const navigate = useNavigate();
-  const { leads, conversations } = useApp();
+  const leadQuery = useLead(leadId);
 
-  const lead = leads.find((l) => l.id === leadId);
-  const conversation = conversations[leadId];
+  if (leadQuery.isLoading) {
+    return (
+      <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+        <PageLoader label="Loading conversation…" />
+      </div>
+    );
+  }
 
-  if (!lead || !conversation) {
+  if (leadQuery.isError || !leadQuery.data) {
     return (
       <div className="mx-auto max-w-5xl px-4 py-10 text-center sm:px-6">
-        <p className="text-sm text-slate-500">This lead could not be found.</p>
-        <Button variant="secondary" className="mt-4" onClick={() => navigate("/app/leads")}>
+        <ErrorState
+          message={apiErrorMessage(
+            leadQuery.error,
+            "This lead could not be found."
+          )}
+          onRetry={() => leadQuery.refetch()}
+        />
+        <Button
+          variant="secondary"
+          className="mt-2"
+          onClick={() => navigate("/app/leads")}
+        >
           Back to leads
         </Button>
       </div>
     );
   }
+
+  const apiLead = leadQuery.data;
+  const lead = mapLead(apiLead);
+  const { thread, draft } = splitConversation(apiLead);
+  const meeting = (apiLead.meetings ?? []).find((m) => m.status === "booked");
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
@@ -254,19 +336,23 @@ export default function Conversation() {
           </div>
 
           <div className="scroll-thin flex-1 space-y-3 overflow-y-auto p-4 sm:p-5 min-h-[280px] max-h-[55vh]">
-            {conversation.messages.map((m) => (
+            {thread.map((m) => (
               <ChatBubble key={m.id} message={m} />
             ))}
           </div>
 
-          {conversation.draft && (
-            <DraftPanel lead={lead} conversation={conversation} />
+          {draft && (
+            <DraftPanel
+              key={`${draft.id}:${draft.updated_at}`}
+              leadId={lead.id}
+              draft={draft}
+            />
           )}
         </Card>
 
         {/* Side panel */}
         <div className="order-first lg:order-none">
-          <LeadDetails lead={lead} />
+          <LeadDetails lead={lead} meeting={meeting} />
         </div>
       </div>
     </div>

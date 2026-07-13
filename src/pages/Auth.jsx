@@ -1,16 +1,42 @@
+import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Logo } from "../components/Logo.jsx";
 import { Button, Input, Label, Card } from "../components/ui.jsx";
+import { InlineError, Spinner } from "../components/states.jsx";
+import { useAuth } from "../context/AuthContext.jsx";
+import { businessApi, apiErrorMessage } from "../lib/api.js";
 
-// Mock auth screens — no real authentication yet.
-// Signup routes to onboarding; login routes straight to the dashboard.
 export default function Auth({ mode }) {
   const navigate = useNavigate();
+  const { login, signup } = useAuth();
   const isSignup = mode === "signup";
 
-  const submit = (e) => {
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const submit = async (e) => {
     e.preventDefault();
-    navigate(isSignup ? "/onboarding" : "/app");
+    setLoading(true);
+    setError("");
+    try {
+      if (isSignup) await signup(email, password);
+      else await login(email, password);
+
+      // New accounts have no business yet → onboarding; otherwise dashboard.
+      try {
+        await businessApi.me();
+        navigate("/app");
+      } catch {
+        navigate("/onboarding");
+      }
+    } catch (err) {
+      setError(apiErrorMessage(err, "Could not sign you in — please try again."));
+    } finally {
+      setLoading(false);
+    }
   };
 
   return (
@@ -31,18 +57,37 @@ export default function Auth({ mode }) {
           {isSignup && (
             <div>
               <Label>Your name</Label>
-              <Input placeholder="Alex Morgan" required />
+              <Input
+                placeholder="Alex Morgan"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
             </div>
           )}
           <div>
             <Label>Email</Label>
-            <Input type="email" placeholder="you@business.com" required />
+            <Input
+              type="email"
+              placeholder="you@business.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
           </div>
           <div>
             <Label>Password</Label>
-            <Input type="password" placeholder="••••••••" required />
+            <Input
+              type="password"
+              placeholder="••••••••"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={6}
+            />
           </div>
-          <Button type="submit" className="w-full">
+          <InlineError>{error}</InlineError>
+          <Button type="submit" className="w-full" disabled={loading}>
+            {loading && <Spinner size={14} />}
             {isSignup ? "Create account" : "Log in"}
           </Button>
         </form>

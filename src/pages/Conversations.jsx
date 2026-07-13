@@ -2,26 +2,22 @@ import { useNavigate } from "react-router-dom";
 import { Sparkles } from "lucide-react";
 import { Card, Avatar } from "../components/ui.jsx";
 import { StatusBadge, ChannelIcon } from "../components/badges.jsx";
-import { useApp } from "../context/AppContext.jsx";
-
-function lastMessage(conv) {
-  return conv.messages[conv.messages.length - 1];
-}
+import { PageLoader, ErrorState, EmptyState } from "../components/states.jsx";
+import { useLeads } from "../lib/queries.js";
+import { apiErrorMessage } from "../lib/api.js";
+import { mapLead } from "../lib/mappers.js";
 
 export default function Conversations() {
   const navigate = useNavigate();
-  const { leads, conversations } = useApp();
+  const leadsQuery = useLeads();
 
-  // Sort by most recent activity, drafts pending approval first.
-  const rows = leads
-    .map((lead) => ({ lead, conv: conversations[lead.id] }))
-    .filter((r) => r.conv)
-    .sort((a, b) => {
-      if (!!b.conv.draft !== !!a.conv.draft) return b.conv.draft ? 1 : -1;
-      return (
-        new Date(lastMessage(b.conv).at) - new Date(lastMessage(a.conv).at)
-      );
-    });
+  // Pending approvals first, then most recent contact.
+  const rows = (leadsQuery.data ?? []).map(mapLead).sort((a, b) => {
+    const aDraft = a.status === "needs_approval";
+    const bDraft = b.status === "needs_approval";
+    if (aDraft !== bDraft) return aDraft ? -1 : 1;
+    return new Date(b.firstContactAt) - new Date(a.firstContactAt);
+  });
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-8">
@@ -33,10 +29,23 @@ export default function Conversations() {
       </p>
 
       <Card className="mt-6 overflow-hidden">
-        <div className="divide-y divide-slate-100">
-          {rows.map(({ lead, conv }) => {
-            const last = lastMessage(conv);
-            return (
+        {leadsQuery.isLoading ? (
+          <PageLoader label="Loading conversations…" />
+        ) : leadsQuery.isError ? (
+          <ErrorState
+            message={apiErrorMessage(
+              leadsQuery.error,
+              "Couldn't load conversations."
+            )}
+            onRetry={() => leadsQuery.refetch()}
+          />
+        ) : rows.length === 0 ? (
+          <EmptyState>
+            No conversations yet — new leads will start threads here.
+          </EmptyState>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {rows.map((lead) => (
               <button
                 key={lead.id}
                 onClick={() => navigate(`/app/leads/${lead.id}`)}
@@ -47,17 +56,16 @@ export default function Conversations() {
                   <span className="text-sm font-medium text-slate-900">
                     {lead.name}
                   </span>
-                  {conv.draft ? (
+                  {lead.status === "needs_approval" ? (
                     <p className="mt-0.5 flex items-center gap-1.5 truncate text-sm text-amber-700">
                       <Sparkles size={13} className="shrink-0" />
                       <span className="truncate">
-                        Draft ready: “{conv.draft}”
+                        AI draft waiting for your approval
                       </span>
                     </p>
                   ) : (
                     <p className="mt-0.5 truncate text-sm text-slate-500">
-                      {last.sender === "lead" ? "" : "You: "}
-                      {last.text}
+                      {lead.preview}
                     </p>
                   )}
                 </div>
@@ -66,9 +74,9 @@ export default function Conversations() {
                 </div>
                 <StatusBadge status={lead.status} />
               </button>
-            );
-          })}
-        </div>
+            ))}
+          </div>
+        )}
       </Card>
     </div>
   );
