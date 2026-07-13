@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { NavLink, Link, Outlet } from "react-router-dom";
+import {
+  NavLink,
+  Link,
+  Outlet,
+  Navigate,
+  useNavigate,
+} from "react-router-dom";
 import {
   LayoutDashboard,
   Users,
@@ -11,7 +17,10 @@ import {
 } from "lucide-react";
 import { Logo } from "../components/Logo.jsx";
 import { Avatar } from "../components/ui.jsx";
-import { useApp } from "../context/AppContext.jsx";
+import { PageLoader } from "../components/states.jsx";
+import { useAuth } from "../context/AuthContext.jsx";
+import { useBusiness } from "../lib/queries.js";
+import { PLAN_META } from "../lib/mappers.js";
 
 const navItems = [
   { to: "/app", label: "Dashboard", icon: LayoutDashboard, end: true },
@@ -20,8 +29,20 @@ const navItems = [
   { to: "/app/settings", label: "Settings", icon: Settings },
 ];
 
-function SidebarNav({ onNavigate }) {
-  const { business } = useApp();
+// business comes from AppLayout's single query — the sidebar must not
+// run its own copy (its mount/unmount would re-trigger the query the
+// layout's loading guard depends on).
+function SidebarNav({ business, onNavigate }) {
+  const { logout } = useAuth();
+  const navigate = useNavigate();
+  const planName = PLAN_META[business?.plan]?.name;
+
+  const handleLogout = () => {
+    onNavigate?.();
+    logout();
+    navigate("/");
+  };
+
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-16 items-center border-b border-slate-200 px-5">
@@ -50,22 +71,22 @@ function SidebarNav({ onNavigate }) {
         ))}
       </nav>
       <div className="border-t border-slate-200 p-3">
-        <Link
-          to="/"
-          onClick={onNavigate}
-          className="flex items-center gap-3 rounded-lg px-3 py-2 hover:bg-slate-100 transition-colors"
+        <button
+          onClick={handleLogout}
+          className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left hover:bg-slate-100 transition-colors cursor-pointer"
+          title="Log out"
         >
-          <Avatar name={business.name} size="sm" />
+          <Avatar name={business?.name || "LeadPilot"} size="sm" />
           <span className="min-w-0 flex-1">
             <span className="block truncate text-sm font-medium text-slate-900">
-              {business.name}
+              {business?.name ?? "Your business"}
             </span>
             <span className="block text-xs text-slate-500">
-              {business.plan.name} plan
+              {planName ? `${planName} plan` : "Log out"}
             </span>
           </span>
           <LogOut size={15} className="text-slate-400" />
-        </Link>
+        </button>
       </div>
     </div>
   );
@@ -73,11 +94,31 @@ function SidebarNav({ onNavigate }) {
 
 export default function AppLayout() {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const businessQuery = useBusiness();
+
+  const noBusinessYet =
+    businessQuery.isError && businessQuery.error?.response?.status === 404;
+
+  // Don't flash half-loaded screens — wait for the business check first.
+  if (businessQuery.isLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50">
+        <PageLoader label="Loading your workspace…" />
+      </div>
+    );
+  }
+
+  // A logged-in user with no business belongs in onboarding, not on a
+  // dashboard full of errors. (Onboarding lives outside this layout.)
+  if (noBusinessYet) {
+    return <Navigate to="/onboarding" replace />;
+  }
+
   return (
     <div className="min-h-screen bg-slate-50">
       {/* Desktop sidebar */}
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-60 border-r border-slate-200 bg-white lg:block">
-        <SidebarNav />
+        <SidebarNav business={businessQuery.data} />
       </aside>
 
       {/* Mobile top bar */}
@@ -109,7 +150,10 @@ export default function AppLayout() {
             >
               <X size={18} />
             </button>
-            <SidebarNav onNavigate={() => setMobileOpen(false)} />
+            <SidebarNav
+              business={businessQuery.data}
+              onNavigate={() => setMobileOpen(false)}
+            />
           </div>
         </div>
       )}

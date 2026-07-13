@@ -1,10 +1,42 @@
-import { Sparkles } from "lucide-react";
+import { Sparkles, Check, AlertCircle, Clock } from "lucide-react";
 
 function formatTime(iso) {
   return new Date(iso).toLocaleTimeString([], {
     hour: "numeric",
     minute: "2-digit",
   });
+}
+
+// Whether an approved reply actually reached the lead on their channel.
+function DeliveryMark({ message }) {
+  if (message.delivery === "sent") {
+    return (
+      <span className="inline-flex items-center gap-0.5" title="Delivered">
+        <Check size={12} />
+      </span>
+    );
+  }
+  if (message.delivery === "failed") {
+    return (
+      <span
+        className="inline-flex items-center gap-1 text-amber-200"
+        title={message.deliveryError || "Could not be delivered"}
+      >
+        <AlertCircle size={11} /> not delivered
+      </span>
+    );
+  }
+  if (message.delivery === "pending") {
+    return (
+      <span
+        className="inline-flex items-center gap-1"
+        title={message.deliveryError || "Waiting to be delivered"}
+      >
+        <Clock size={11} /> not sent
+      </span>
+    );
+  }
+  return null;
 }
 
 // Lead messages sit on the left; business/AI replies on the right.
@@ -31,6 +63,7 @@ export function ChatBubble({ message }) {
             </span>
           )}
           <span>{formatTime(message.at)}</span>
+          {!fromLead && <DeliveryMark message={message} />}
         </div>
       </div>
     </div>
