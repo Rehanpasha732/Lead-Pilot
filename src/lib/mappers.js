@@ -1,9 +1,25 @@
 // Maps backend records (snake_case) to the shapes the presentational
 // components already expect, so the UI code stays untouched.
 
+// Format a raw contact (digits from WhatsApp) as a readable number.
+export const formatContact = (contact) => {
+  if (!contact) return "";
+  const digits = String(contact).replace(/[^\d]/g, "");
+  return digits ? `+${digits}` : "";
+};
+
+// WhatsApp profile names can be missing or junk ("...", emoji-only).
+// The owner needs *something* they can act on, so fall back to the number.
+const displayName = (lead) => {
+  const name = (lead.name ?? "").trim();
+  const meaningful = name && /[\p{L}\p{N}]/u.test(name);
+  return meaningful ? name : formatContact(lead.contact) || "Unknown lead";
+};
+
 export const mapLead = (l) => ({
   id: l.id,
-  name: l.name,
+  name: displayName(l),
+  contact: formatContact(l.contact),
   channel: l.channel,
   source: l.source ?? "—",
   firstContactAt: l.first_contact,
